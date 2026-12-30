@@ -93,7 +93,7 @@ def test_admin_downloads_a_zip_with_every_section_and_a_manifest(db, world):
     z, manifest = _bundle(resp)
     assert sorted(z.namelist()) == [
         "SHA256SUMS", "audit_log.csv", "control_mapping.csv", "failed_checks.csv", "manifest.json", "members.csv",
-        "outside_collaborators.csv", "scan_history.csv", "waivers.csv",
+        "outside_collaborators.csv", "remediation_timeline.csv", "scan_history.csv", "waivers.csv",
     ]
     assert manifest["org"] == "acme-ev" and manifest["generated_by"] == "ev-admin@e.com"
     assert manifest["clevis_version"] and manifest["truncated"] is False
@@ -113,6 +113,50 @@ def test_admin_downloads_a_zip_with_every_section_and_a_manifest(db, world):
     assert [r["login"] for r in _rows(z, "outside_collaborators.csv")] == ["contractor"]
     assert any(r["action"] == "token.created" for r in _rows(z, "audit_log.csv"))
     assert manifest["files"]["waivers.csv"] == {"rows": 0, "truncated": False}
+
+
+def test_remediation_timeline_is_one_row_per_failure_episode(db, world):
+    acme = world["acme"]
+    check = lambda status, **extra: {  # noqa: E731 -- a fixture, not production code
+        "id": "repository_default_branch_protection_enabled", "title": "Branch protection", "severity": "high",
+        "status": status, "scored": True, "value": {}, **extra,
+    }
+    _scan(db, acme, 50, age_days=4, checks=[check("fail")])
+    _scan(db, acme, 50, age_days=3, checks=[check("error")])  # still the same episode
+    _scan(db, acme, 100, age_days=2, checks=[check("pass")])  # the pass closes it
+    waived = {"until": "2099-01-01T00:00:00+00:00", "owner": "platform", "reason": "legacy", "repos": None}
+    _scan(db, acme, 50, age_days=1, checks=[check("fail", waived=waived)])  # a second, still-open episode
+
+    resp = _client(db, world["users"]["admin"]).get("/orgs/acme-ev/evidence")
+    assert resp.status_code == 200
+    z, manifest = _bundle(resp)
+
+    rows = _rows(z, "remediation_timeline.csv")
+    assert [r["check_id"] for r in rows] == ["repository_default_branch_protection_enabled"] * 2
+    closed = next(r for r in rows if r["first_passing_scan_at"])
+    opened = next(r for r in rows if not r["first_passing_scan_at"])
+    assert closed["first_failed_scan_at"] == (NOW - timedelta(days=4)).isoformat()
+    assert closed["first_passing_scan_at"] == (NOW - timedelta(days=2)).isoformat()
+    assert (closed["days_open"], closed["waived"]) == ("2", "false")
+    # Open at export: no passing scan yet, and the days count up to generated_at.
+    assert opened["first_failed_scan_at"] == (NOW - timedelta(days=1)).isoformat()
+    assert (opened["days_open"], opened["waived"]) == ("1", "true")
+    assert manifest["files"]["remediation_timeline.csv"] == {"rows": 2, "truncated": False}
+
+
+def test_remediation_timeline_not_applicable_ends_an_episode(db, world):
+    acme = world["acme"]
+    check = lambda status: {  # noqa: E731
+        "id": "repository_secret_scanning_enabled", "title": "Secret scanning", "severity": "high",
+        "status": status, "scored": True, "value": {},
+    }
+    _scan(db, acme, 50, age_days=3, checks=[check("fail")])
+    _scan(db, acme, 100, age_days=2, checks=[check("not_applicable")])
+
+    resp = _client(db, world["users"]["admin"]).get("/orgs/acme-ev/evidence")
+    rows = [r for r in _rows(_bundle(resp)[0], "remediation_timeline.csv") if r["check_id"] == "repository_secret_scanning_enabled"]
+    assert len(rows) == 1 and rows[0]["first_passing_scan_at"] == (NOW - timedelta(days=2)).isoformat()
+    assert rows[0]["days_open"] == "1"
 
 
 def test_waiver_register_lists_every_waiver_even_ones_masking_nothing_or_expired_and_ignores_the_range(db, world):

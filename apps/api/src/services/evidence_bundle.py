@@ -9,6 +9,8 @@ Contents (all scoped to one org's tenant, over an optional date range):
   repository access held by outside collaborators;
 - ``waivers.csv``: the waiver (accepted-risk) register as it stands, whether or not a waiver currently masks a
   failing check, revoked waivers included, with who revoked each and when;
+- ``remediation_timeline.csv``: one row per failure episode of a check — when it first failed, when a scan
+  first saw it pass again (empty while open), how many days it stayed open and whether it was waived;
 - ``audit_log.csv``: the org's audit slice, read server-side with the same tenant filter as
   ``GET /orgs/{org}/audit`` (not whatever rows a browser happened to load);
 - ``manifest.json``: when, for whom, what range, which Clevis version, row counts, truncation flags and the
@@ -214,6 +216,46 @@ def _scan_files(scans: list[dict]) -> tuple[str, str, int, bool, int]:
     )
 
 
+def _timeline_days(start: str, end: str) -> int:
+    try:
+        return max(0, (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _remediation_timeline(scans: list[dict], now: datetime) -> list[list[object]]:
+    """One row per failure episode: a run of scans where a check was failing or erroring, ended by a scan where
+    it passed (or did not apply), so fail -> error -> fail is one episode and fail -> pass -> fail is two. A scan
+    that does not mention the check says nothing and leaves the episode open. ``days_open`` counts to the ending
+    scan, or to the export for an episode still open."""
+    ordered = sorted((s for s in scans if s.get("created_at")), key=lambda s: (s["created_at"], s["id"]))
+    open_episodes: dict[str, dict] = {}
+    rows: list[list[object]] = []
+    for scan in ordered:
+        at = scan["created_at"]
+        for check in scan.get("checks") or []:
+            check_id = check.get("id")
+            status = check.get("status")
+            if not check_id or status not in ("fail", "error", "pass", "not_applicable"):
+                continue
+            failing = status in ("fail", "error")
+            episode = open_episodes.get(check_id)
+            if failing:
+                if episode is None:
+                    episode = open_episodes[check_id] = {"first": at, "waived": False}
+                # Any waiver during the episode marks it: an accepted risk should not read like an open failure.
+                episode["waived"] = episode["waived"] or bool(check.get("waived"))
+            elif episode is not None:
+                rows.append([check_id, episode["first"], at, _timeline_days(episode["first"], at), episode["waived"]])
+                del open_episodes[check_id]
+    for check_id, episode in open_episodes.items():
+        rows.append(
+            [check_id, episode["first"], "", _timeline_days(episode["first"], now.isoformat()), episode["waived"]]
+        )
+    rows.sort(key=lambda row: (str(row[0]), str(row[1])))
+    return rows
+
+
 def build_bundle(
     db: Session,
     *,
@@ -245,6 +287,13 @@ def build_bundle(
         "repos_truncated": repos_truncated,
         "repos_truncation_unknown_rows": unknown_rows,
     }
+
+    timeline_rows = _remediation_timeline(scans, now)
+    contents["remediation_timeline.csv"] = to_csv(
+        ["check_id", "first_failed_scan_at", "first_passing_scan_at", "days_open", "waived"], timeline_rows
+    )
+    # A truncated scan history can cut an episode's first failure (or its recovery) out of the window.
+    files["remediation_timeline.csv"] = {"rows": len(timeline_rows), "truncated": scans_truncated}
 
     mapping_rows = [
         [cid, control_mapping.framework_name(r["framework"]), r["id"], r["name"]]
@@ -326,6 +375,10 @@ def build_bundle(
         "waivers.csv is the register as of generated_at, regardless of the date range, revoked waivers included "
         "(status, revoked_by, revoked_at). Waivers revoked before Clevis kept them were deleted and appear only as "
         "waiver.revoke rows in the audit log.",
+        "remediation_timeline.csv lists one row per run of failing or errored scans for a check; a pass or "
+        "not_applicable ends the run and fail -> error -> fail is one run. first_passing_scan_at is empty for a run "
+        "still open at export, and days_open then counts up to generated_at. waived is true when any scan in the "
+        "run carried a waiver.",
         "audit_log.csv lists the rows that existed when this export was generated; the export itself is "
         "recorded as an evidence.export row afterwards.",
         "To check that the bundle was not edited after export, first compare the SHA-256 of manifest.json with "
